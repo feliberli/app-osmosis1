@@ -1,0 +1,1172 @@
+﻿import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { Card, CardContent } from '@/components/ui/card';
+import { Slider } from '@/components/ui/slider';
+import { Input } from '@/components/ui/input';
+import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from 'recharts';
+
+/**
+ * Simulador Fisicoquímico de Concentración
+ * - Agua de alimentación, parámetros de operación y balances Feed → Permeado → Concentrado
+ * - Semáforo de incrustaciones (CaCO₃, CaSO₄, Mg(OH)₂, Sílice)
+ * - Límite de Sílice por tabla en función del pH @ 20 °C
+ * - Gráfico pH vs Recuperación (solo en pantalla)
+ * - Exportar a PDF (print) y a Excel (CSV de corrientes)
+ */
+
+export default function App() {
+  // -------------------- ENTRADA DE AGUA DE ALIMENTACIÓN --------------------
+  const [meta, setMeta] = useState({
+    cliente: '',
+    planta: '',
+    localidad: '',
+    analista: '',
+    fecha: new Date().toISOString().slice(0, 10), // yyyy-mm-dd
+  });
+
+  const [feed, setFeed] = useState({
+    ph: 7.5,
+    alcalinidad: 120, // mg/L como CaCO3
+    temperatura: 25, // °C
+    conductividad: 800, // µS/cm
+    dureza: 200, // mg/L como CaCO3
+    calcio: 60, // mg/L
+    magnesio: 30, // mg/L
+    sodio: 50, // mg/L
+    potasio: 5, // mg/L
+    cloruros: 100, // mg/L
+    sulfatos: 80, // mg/L
+    silice: 5, // mg/L SiO2
+  });
+
+  // -------------------- PARÁMETROS DE ÓSMOSIS INVERSA --------------------
+  const [recuperacion, setRecuperacion] = useState(0.5);
+  const [rechazos, setRechazos] = useState({
+    sales: 0.98,
+    dureza: 0.99,
+    alcalinidad: 0.95,
+    silice: 0.98,
+    co2: 0.1,
+  });
+
+  // -------------------- POLARIZACIÓN DE CONCENTRACIÓN --------------------
+  const [usarFlujoParaCFm, setUsarFlujoParaCFm] = useState(false);
+  const [cfm, setCfm] = useState(1.2); // factor de polarización en la cara de membrana
+  const [jwLMH, setJwLMH] = useState(20);
+  const [k_ms, setKms] = useState(1e-5);
+
+  const CFmEfectivo = useMemo(() => {
+    if (!usarFlujoParaCFm) return Math.min(Math.max(cfm, 1.0), 5.0);
+    const jw_ms = (jwLMH * 1e-3) / 3600; // LMH → m/s
+    const cfmCalc = Math.exp(Math.max(0, jw_ms / Math.max(k_ms, 1e-8)));
+    return Math.min(Math.max(cfmCalc, 1.0), 5.0);
+  }, [usarFlujoParaCFm, cfm, jwLMH, k_ms]);
+
+  // -------------------- NUEVO Límite de Sílice (solo tabla pH @20°C) --------------------
+  const tablaSiO2 = useMemo(
+    () => [
+      { pH: 6.5, S: 110 },
+      { pH: 6.75, S: 112 },
+      { pH: 7.0, S: 115 },
+      { pH: 7.25, S: 118 },
+      { pH: 7.5, S: 122 },
+      { pH: 7.75, S: 127 },
+      { pH: 8.0, S: 133 },
+      { pH: 8.25, S: 140 },
+      { pH: 8.5, S: 150 },
+      { pH: 8.75, S: 165 },
+      { pH: 9.0, S: 185 },
+    ],
+    [],
+  );
+
+  function interpSolubilidadSiO2(pH: number): number {
+    const tbl = tablaSiO2;
+    if (!isFinite(pH)) return tbl[5].S; // default ~ pH 7.75
+
+    if (pH <= tbl[0].pH) return tbl[0].S;
+    if (pH >= tbl[tbl.length - 1].pH) return tbl[tbl.length - 1].S;
+
+    for (let i = 0; i < tbl.length - 1; i++) {
+      const a = tbl[i];
+      const b = tbl[i + 1];
+      if (pH >= a.pH && pH <= b.pH) {
+        const t = (pH - a.pH) / (b.pH - a.pH);
+        return a.S + t * (b.S - a.S);
+      }
+    }
+    return tbl[tbl.length - 1].S;
+  }
+
+  function calcularLimiteSiliceNuevo(pH_conc: number, Si_cc_mgL: number) {
+    const limite = Math.max(1, interpSolubilidadSiO2(pH_conc)); // mg/L @20°C
+    const SR = Si_cc_mgL / limite;
+    const color = SR <= 0.8 ? 'verde' : SR <= 1.1 ? 'amarillo' : 'rojo';
+    const detalle = `Si_cc = ${Si_cc_mgL.toFixed(2)} mg/L · Límite = ${limite.toFixed(
+      2,
+    )} mg/L (tabla @20°C) · SR = ${SR.toFixed(2)} · pH=${pH_conc.toFixed(2)}`;
+    return { limite, SR, color, detalle };
+  }
+
+  // -------------------- UTILIDADES QUÍMICAS --------------------
+  const mgL_to_molL = (mgL: number, MW: number) => (Math.max(0, mgL) / 1000) / MW;
+
+  const constantesEquilibrio = (T: number) => {
+    const TK = T + 273.15;
+    const log10 = (x: number) => Math.log(x) / Math.log(10);
+    const K1 = 10 ** (-356.3094 + 21834.37 / TK + 126.8339 * log10(TK) - 1684915 / TK ** 2);
+    const K2 = 10 ** (-107.8871 + 5151.79 / TK + 38.9256 * log10(TK) - 563713.9 / TK ** 2);
+    const Kw = 10 ** (-14.0 + 0.0335 * (T - 25));
+    return { K1, K2, Kw };
+  };
+
+  const co2DesdePHyTA = (TA_mgL: number, T_C: number, pH_medido: number) => {
+    const { K1, K2, Kw } = constantesEquilibrio(T_C);
+    const TA = TA_mgL / 50000; // mol/L como CaCO3
+    const H = 10 ** -pH_medido;
+    const OH = Kw / H;
+    const denom = K1 / H + (2 * K1 * K2) / (H * H);
+    const CO2 = Math.max(0, (TA - OH + H) / Math.max(denom, 1e-30)); // mol/L
+    return CO2;
+  };
+
+  const calcularEquilibrio = (TA_mgL: number, T_C: number, CO2_fijo: number | null = null) => {
+    const { K1, K2, Kw } = constantesEquilibrio(T_C);
+    const TA = Math.max(0, TA_mgL) / 50000; // mol/L
+    const residuo = (pH: number) => {
+      const H = 10 ** -pH;
+      const OH = Kw / H;
+      const CO2 =
+        CO2_fijo !== null
+          ? Math.max(0, CO2_fijo)
+          : (TA * H ** 2) / (K1 * H + 2 * K1 * K2 + H ** 2);
+      const HCO3 = (K1 * CO2) / H;
+      const CO3 = (K2 * HCO3) / H;
+      return HCO3 + 2 * CO3 + OH - H - TA;
+    };
+    const clampPH = (x: number) => Math.min(14, Math.max(0, x));
+
+    let pH = 7.0;
+    let ok = false;
+    for (let i = 0; i < 30; i++) {
+      const f0 = residuo(pH);
+      const h = 1e-3;
+      const df = (residuo(pH + h) - f0) / h || 1e-12;
+      let step = f0 / df;
+      step = Math.max(-1.5, Math.min(1.5, step));
+      let pHnew = clampPH(pH - step);
+      let tries = 0;
+      while (Math.abs(residuo(pHnew)) > Math.abs(f0) && tries < 5) {
+        step *= 0.5;
+        pHnew = clampPH(pH - step);
+        tries++;
+      }
+      pH = pHnew;
+      if (!isFinite(pH)) {
+        pH = 7;
+        break;
+      }
+      if (Math.abs(residuo(pH)) < 1e-9) {
+        ok = true;
+        break;
+      }
+    }
+    if (!ok) {
+      let a = 0;
+      let b = 14;
+      let fa = residuo(a);
+      let fb = residuo(b);
+      if (fa * fb > 0) {
+        const grid = 141;
+        let found = false;
+        let prevPH = 0;
+        let prevF = fa;
+        for (let i = 1; i <= grid; i++) {
+          const x = (i * 14) / grid;
+          const fx = residuo(x);
+          if (prevF * fx <= 0) {
+            a = prevPH;
+            b = x;
+            fa = prevF;
+            fb = fx;
+            found = true;
+            break;
+          }
+          prevPH = x;
+          prevF = fx;
+        }
+        if (!found) {
+          a = 6;
+          b = 8;
+          fa = residuo(a);
+          fb = residuo(b);
+        }
+      }
+      for (let i = 0; i < 60; i++) {
+        const m = 0.5 * (a + b);
+        const fm = residuo(m);
+        if (Math.abs(fm) < 1e-9 || b - a < 1e-6) {
+          pH = m;
+          ok = true;
+          break;
+        }
+        if (fa * fm <= 0) {
+          b = m;
+          fb = fm;
+        } else {
+          a = m;
+          fa = fm;
+        }
+      }
+    }
+
+    pH = clampPH(pH);
+    const H = 10 ** -pH;
+    const OH = Kw / H;
+    const CO2 =
+      CO2_fijo !== null
+        ? Math.max(0, CO2_fijo)
+        : (TA * H ** 2) / (K1 * H + 2 * K1 * K2 + H ** 2);
+    const HCO3 = (K1 * CO2) / H;
+    const CO3 = (K2 * HCO3) / H;
+    return { pH, CO2, HCO3, CO3 };
+  };
+
+  const calcLSI = (
+    pH_meas: number,
+    T_C: number,
+    TDS_mgL: number,
+    Ca_mgL_as_Ca: number,
+    alcalinidad_mgL_as_CaCO3: number,
+  ) => {
+    const TDS = Math.max(1, TDS_mgL);
+    const TK = T_C + 273.15;
+    const Ca_as_CaCO3 = Math.max(0.01, Ca_mgL_as_Ca * 2.497);
+    const Alk = Math.max(0.01, alcalinidad_mgL_as_CaCO3);
+    const A = (Math.log10(TDS) - 1) / 10;
+    const B = -13.12 * Math.log10(TK) + 34.55;
+    const C = Math.log10(Ca_as_CaCO3) - 0.4;
+    const D = Math.log10(Alk);
+    const pHs = 9.3 + A + B - (C + D);
+    const LSI = pH_meas - pHs;
+    return { pHs, LSI };
+  };
+
+  const calcTDS = (comp: any) => {
+    const HCO3_mgL = Math.max(0, comp.alcalinidad) * 1.22;
+    const sum =
+      Math.max(0, comp.calcio) +
+      Math.max(0, comp.magnesio) +
+      Math.max(0, comp.sodio) +
+      Math.max(0, comp.potasio) +
+      Math.max(0, comp.cloruros) +
+      Math.max(0, comp.sulfatos) +
+      Math.max(0, comp.silice) +
+      HCO3_mgL;
+    return sum;
+  };
+
+  // -------------------- BALANCE RO --------------------
+  const [tabla, setTabla] = useState<any[]>([]);
+  const [semaforo, setSemaforo] = useState<any[]>([]);
+  const [serieEquilibrio, setSerieEquilibrio] = useState<any[]>([]);
+  const [phSweepEnabled, setPhSweepEnabled] = useState(false);
+  const [phSweepSeries, setPhSweepSeries] = useState<any[]>([]);
+
+  const simular = () => {
+    const Y = Math.max(0.05, Math.min(0.85, recuperacion));
+    const T = feed.temperatura;
+    const cfmEff = CFmEfectivo;
+
+    const CO2_feed_medido = co2DesdePHyTA(feed.alcalinidad, T, feed.ph);
+
+    const Qf = 1.0;
+    const Qp = Y * Qf;
+    const Qc = (1 - Y) * Qf;
+
+    const bal = (Cb: number, Rm: number) => {
+      const Cm = Math.max(0, Cb) * cfmEff;
+      const Cp = (1 - Rm) * Cm;
+      const Cc = (Cb * Qf - Cp * Qp) / Qc;
+      return { Cp: Math.max(0, Cp), Cc: Math.max(0, Cc), Cm: Math.max(0, Cm) };
+    };
+
+    const bDureza = bal(feed.dureza, rechazos.dureza);
+    const bCa = bal(feed.calcio, rechazos.dureza);
+    const bMg = bal(feed.magnesio, rechazos.dureza);
+    const bNa = bal(feed.sodio, rechazos.sales);
+    const bK = bal(feed.potasio, rechazos.sales);
+    const bCl = bal(feed.cloruros, rechazos.sales);
+    const bSO4 = bal(feed.sulfatos, rechazos.sales);
+    const bSi = bal(feed.silice, rechazos.silice);
+    const bTA = bal(feed.alcalinidad, rechazos.alcalinidad);
+
+    const bCO2 = (() => {
+      const Cb_mol = CO2_feed_medido;
+      const Cm_mol = Cb_mol * cfmEff;
+      const Cp_mol = (1 - rechazos.co2) * Cm_mol;
+      const Cc_mol = (Cb_mol * Qf - Cp_mol * Qp) / Qc;
+      return { Cp_mol, Cc_mol, Cm_mol, Cb_mol };
+    })();
+
+    const eqPerm = calcularEquilibrio(bTA.Cp, T, bCO2.Cp_mol);
+    const eqConc = calcularEquilibrio(bTA.Cc, T, bCO2.Cc_mol);
+
+    const feedComp = { ...feed };
+    const permComp = {
+      calcio: bCa.Cp,
+      magnesio: bMg.Cp,
+      sodio: bNa.Cp,
+      potasio: bK.Cp,
+      cloruros: bCl.Cp,
+      sulfatos: bSO4.Cp,
+      silice: bSi.Cp,
+      alcalinidad: bTA.Cp,
+    };
+    const concComp = {
+      calcio: bCa.Cc,
+      magnesio: bMg.Cc,
+      sodio: bNa.Cc,
+      potasio: bK.Cc,
+      cloruros: bCl.Cc,
+      sulfatos: bSO4.Cc,
+      silice: bSi.Cc,
+      alcalinidad: bTA.Cc,
+    };
+
+    const TDS_feed = calcTDS(feedComp);
+    const TDS_perm = calcTDS(permComp);
+    const TDS_conc = calcTDS(concComp);
+
+    const LSI_feed = calcLSI(feed.ph, T, TDS_feed, feedComp.calcio, feedComp.alcalinidad);
+    const LSI_perm = calcLSI(eqPerm.pH, T, TDS_perm, permComp.calcio, permComp.alcalinidad);
+    const LSI_conc = calcLSI(eqConc.pH, T, TDS_conc, concComp.calcio, concComp.alcalinidad);
+
+    // ---- NUEVO Límite de Sílice (solo tabla) ----
+    const Si_cc = Math.max(0, bSi.Cc);
+    const SiNuevo = calcularLimiteSiliceNuevo(eqConc.pH, Si_cc);
+
+    const filas = [
+      { parametro: 'Temperatura', unidad: '°C', feed: T, perm: T, conc: T },
+      { parametro: 'pH', unidad: '-', feed: feed.ph, perm: eqPerm.pH, conc: eqConc.pH },
+      {
+        parametro: 'Alcalinidad',
+        unidad: 'mg/L CaCO₃',
+        feed: feed.alcalinidad,
+        perm: bTA.Cp,
+        conc: bTA.Cc,
+      },
+      {
+        parametro: 'TDS (suma sales)',
+        unidad: 'mg/L',
+        feed: TDS_feed,
+        perm: TDS_perm,
+        conc: TDS_conc,
+      },
+      {
+        parametro: 'Dureza total',
+        unidad: 'mg/L CaCO₃',
+        feed: feed.dureza,
+        perm: bDureza.Cp,
+        conc: bDureza.Cc,
+      },
+      { parametro: 'Ca²⁺', unidad: 'mg/L', feed: feed.calcio, perm: bCa.Cp, conc: bCa.Cc },
+      {
+        parametro: 'Mg²⁺',
+        unidad: 'mg/L',
+        feed: feed.magnesio,
+        perm: bMg.Cp,
+        conc: bMg.Cc,
+      },
+      { parametro: 'Na⁺', unidad: 'mg/L', feed: feed.sodio, perm: bNa.Cp, conc: bNa.Cc },
+      { parametro: 'K⁺', unidad: 'mg/L', feed: feed.potasio, perm: bK.Cp, conc: bK.Cc },
+      { parametro: 'Cl⁻', unidad: 'mg/L', feed: feed.cloruros, perm: bCl.Cp, conc: bCl.Cc },
+      {
+        parametro: 'SO₄²⁻',
+        unidad: 'mg/L',
+        feed: feed.sulfatos,
+        perm: bSO4.Cp,
+        conc: bSO4.Cc,
+      },
+      {
+        parametro: 'Sílice (SiO₂)',
+        unidad: 'mg/L',
+        feed: feed.silice,
+        perm: bSi.Cp,
+        conc: bSi.Cc,
+      },
+      {
+        parametro: 'Límite de Sílice (nuevo)',
+        unidad: 'mg/L',
+        feed: null,
+        perm: null,
+        conc: SiNuevo.limite,
+      },
+      {
+        parametro: 'SR Sílice (nuevo)',
+        unidad: '—',
+        feed: null,
+        perm: null,
+        conc: SiNuevo.SR,
+      },
+      {
+        parametro: 'LSI (Langelier)',
+        unidad: '—',
+        feed: LSI_feed.LSI,
+        perm: LSI_perm.LSI,
+        conc: LSI_conc.LSI,
+      },
+    ];
+
+    setTabla(filas);
+
+    // ---- Semáforo de incrustaciones (concentrado) ----
+    const MW = { Ca: 40.078, Mg: 24.305, SO4: 96.06 };
+    const Ksp = { CaCO3: 3.3e-9, CaSO4: 2.4e-5, MgOH2: 5.61e-12 };
+    const Ca_c = mgL_to_molL(bCa.Cc, MW.Ca);
+    const Mg_c = mgL_to_molL(bMg.Cc, MW.Mg);
+    const SO4_c = mgL_to_molL(bSO4.Cc, MW.SO4);
+    const { Kw } = constantesEquilibrio(T);
+    const H = 10 ** -eqConc.pH;
+    const OH = Kw / H;
+    const SR_CaCO3 = (Ca_c * Math.max(0, eqConc.CO3)) / Ksp.CaCO3;
+    const SR_CaSO4 = (Ca_c * SO4_c) / Ksp.CaSO4;
+    const SR_MgOH2 = (Mg_c * OH * OH) / Ksp.MgOH2;
+
+    const colorSR = (sr: number) => (sr <= 0.8 ? 'verde' : sr <= 1.1 ? 'amarillo' : 'rojo');
+
+    setSemaforo([
+      {
+        especie: 'CaCO₃ en concentrado',
+        SR: SR_CaCO3,
+        color: colorSR(SR_CaCO3),
+        detalle: `IAP/Ksp = ${SR_CaCO3.toFixed(2)}`,
+      },
+      {
+        especie: 'CaSO₄ en concentrado',
+        SR: SR_CaSO4,
+        color: colorSR(SR_CaSO4),
+        detalle: `IAP/Ksp = ${SR_CaSO4.toFixed(2)}`,
+      },
+      {
+        especie: 'Mg(OH)₂ en concentrado',
+        SR: SR_MgOH2,
+        color: colorSR(SR_MgOH2),
+        detalle: `IAP/Ksp = ${SR_MgOH2.toFixed(2)}`,
+      },
+      {
+        especie: 'Sílice (SiO₂) en concentrado',
+        SR: SiNuevo.SR,
+        color: SiNuevo.color,
+        detalle: SiNuevo.detalle,
+      },
+    ]);
+
+    // Serie pH vs recuperación
+    const serie: any[] = [];
+    for (let y = 0.1; y <= 0.85; y += 0.05) {
+      const Qp2 = y * Qf;
+      const Qc2 = (1 - y) * Qf;
+      const CpTA2 = (1 - rechazos.alcalinidad) * feed.alcalinidad * cfmEff;
+      const CcTA2 = (feed.alcalinidad * Qf - CpTA2 * Qp2) / Qc2;
+      const CpCO22 = (1 - rechazos.co2) * CO2_feed_medido * cfmEff;
+      const CcCO22 = (CO2_feed_medido * Qf - CpCO22 * Qp2) / Qc2;
+      const eqP2 = calcularEquilibrio(CpTA2, T, CpCO22);
+      const eqC2 = calcularEquilibrio(CcTA2, T, CcCO22);
+      serie.push({ rec: parseFloat(y.toFixed(2)), pH_perm: eqP2.pH, pH_conc: eqC2.pH });
+    }
+    setSerieEquilibrio(serie);
+
+    // Sensibilidad de sílice vs pH (opcional)
+    if (phSweepEnabled) {
+      const sweep: any[] = [];
+      for (let phv = 7.1; phv <= 9.001; phv = Math.round((phv + 0.1) * 100) / 100) {
+        const lim = interpSolubilidadSiO2(phv);
+        const SRv = Si_cc / Math.max(1e-6, lim);
+        sweep.push({
+          pH: parseFloat(phv.toFixed(2)),
+          Si_lim: parseFloat(lim.toFixed(3)),
+          SR: parseFloat(SRv.toFixed(3)),
+          Si_cc: Si_cc,
+        });
+      }
+      setPhSweepSeries(sweep);
+    } else {
+      setPhSweepSeries([]);
+    }
+  };
+
+  useEffect(() => {
+    simular();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [feed, recuperacion, rechazos, CFmEfectivo, phSweepEnabled]);
+
+  // -------------------- Tests mínimos (no bloqueantes) --------------------
+  useEffect(() => {
+    const near = (a: number, b: number, tol = 1e-6) => Math.abs(a - b) <= tol;
+    const t = (ph: number) => interpSolubilidadSiO2(ph);
+    console.assert(near(t(6.5), 110), 'Test SiO2 pH 6.50');
+    console.assert(near(t(7.0), 115), 'Test SiO2 pH 7.00');
+    console.assert(near(t(7.375), 116.5), 'Test SiO2 interp 7.25→7.50');
+    console.assert(near(t(8.75), 165), 'Test SiO2 pH 8.75');
+    console.assert(t(6.3) >= 110 && t(9.1) <= 185, 'Clamps extremos');
+  }, []);
+
+  // -------------------- UI HELPERS --------------------
+  const clampNum = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
+  const handleFeed = (k: keyof typeof feed, v: string) =>
+    setFeed({ ...feed, [k]: Math.max(0, parseFloat(v)) || 0 });
+  const handleR = (k: keyof typeof rechazos, v: string) =>
+    setRechazos({ ...rechazos, [k]: clampNum(parseFloat(v), 0, 0.9999) || 0 });
+
+  const findLSI = (arr: any[]) =>
+    (arr || []).find((r) => r.parametro?.toLowerCase?.().includes('lsi')) || {
+      feed: null,
+      perm: null,
+      conc: null,
+    };
+  const lsiRow = findLSI(tabla);
+
+  const colorFromLSI = (lsi: number | null) =>
+    !isFinite(lsi as number) ? 'gray' : lsi! <= 0 ? 'green' : lsi! <= 0.5 ? 'yellow' : 'red';
+
+  const SemaforoVisual = ({ value }: { value: number | null }) => {
+    const col = colorFromLSI(value);
+    const circle = (c: 'red' | 'yellow' | 'green' | 'gray') => {
+      const styles: CSSProperties = {
+        width: 36,
+        height: 36,
+        borderRadius: '50%',
+        boxShadow: c === col ? '0 6px 20px rgba(0,0,0,0.25)' : 'none',
+        margin: '8px 0',
+      };
+      if (c === 'red') styles.background = 'linear-gradient(180deg,#f87171,#b91c1c)';
+      if (c === 'yellow') styles.background = 'linear-gradient(180deg,#fde68a,#f59e0b)';
+      if (c === 'green') styles.background = 'linear-gradient(180deg,#86efac,#059669)';
+      if (c === 'gray') styles.background = '#e5e7eb';
+      return <div style={styles} />;
+    };
+    return (
+      <div className="flex items-center gap-4">
+        <div
+          style={{
+            width: 56,
+            padding: 8,
+            borderRadius: 12,
+            background: '#0f172a10',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          {circle('red')}
+          {circle('yellow')}
+          {circle('green')}
+        </div>
+        <div>
+          <div className="text-sm font-medium">
+            LSI = {typeof value === 'number' ? value.toFixed(2) : '—'}
+          </div>
+          <div className="text-xs text-slate-500">
+            {value === null
+              ? 'sin dato'
+              : value <= 0
+              ? 'No incrustante'
+              : value <= 0.5
+              ? 'Riesgo moderado'
+              : 'Riesgo alto'}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const exportarPDF = () => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.print();
+    } catch (err) {
+      console.error('Error al intentar imprimir/exportar a PDF:', err);
+      alert('No se pudo abrir el diálogo de impresión en este entorno.');
+    }
+  };
+
+  const exportarExcel = () => {
+    if (!tabla || tabla.length === 0) {
+      alert('No hay datos para exportar. Primero ejecuta el cálculo.');
+      return;
+    }
+
+    const headers = ['Parametro', 'Unidad', 'Alimentación', 'Permeado', 'Concentrado'];
+    const rows = tabla.map((r) => [
+      r.parametro,
+      r.unidad,
+      typeof r.feed === 'number' ? r.feed.toFixed(3) : r.feed,
+      typeof r.perm === 'number' ? r.perm.toFixed(3) : r.perm,
+      typeof r.conc === 'number' ? r.conc.toFixed(3) : r.conc,
+    ]);
+
+    const csvString = [headers, ...rows]
+      .map((e) => e.map((v) => (v === null || v === undefined ? '' : String(v))).join(','))
+      .join('\n');
+
+    // Entornos de preview a veces bloquean descargas programáticas, pero en un navegador real esto descarga el archivo.
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      console.error('Entorno sin DOM: no es posible descargar el CSV automáticamente.');
+      console.log(csvString);
+      return;
+    }
+
+    const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', 'corrientes_RO.csv');
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+
+    alert('Se generó el archivo corrientes_RO.csv. Revisa la carpeta de descargas de tu navegador.');
+  };
+
+  // -------------------- UI --------------------
+  return (
+    <div className="min-h-screen bg-sky-50 p-6 space-y-6">
+      <style>{`
+        @media print {
+          body {
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+          }
+          .no-print {
+            display: none !important;
+          }
+        }
+      `}</style>
+      <header
+        className="flex items-center justify-between gap-4 p-4 rounded-lg"
+        style={{
+          background: 'linear-gradient(90deg,#f0fdf4,#ecfeff)',
+          boxShadow: '0 6px 20px rgba(16,185,129,0.06)',
+        }}
+      >
+        <div className="flex items-center gap-4">
+          <img src="/LogoGlensol.png" alt="Glensol" style={{ height: 56 }} />
+          <div>
+            <h1 className="text-2xl font-extrabold text-emerald-700">Glensol</h1>
+            <div className="text-sm text-emerald-600">
+              Simulador Fisicoquímico de Concentración
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              v2.0 — Límite de sílice por tabla @20°C
+            </div>
+          </div>
+        </div>
+        <div className="ml-2 flex items-center gap-2">
+          <button
+            type="button"
+            className="px-3 py-1 rounded-full text-xs font-semibold"
+            style={{
+              background: 'linear-gradient(90deg,#10b981,#059669)',
+              color: 'white',
+              boxShadow: '0 6px 18px rgba(16,185,129,0.18)',
+            }}
+            onClick={exportarPDF}
+          >
+            Exportar PDF
+          </button>
+          <button
+            type="button"
+            onClick={exportarExcel}
+            className="px-3 py-1 rounded-full text-xs font-semibold bg-blue-600 text-white shadow"
+          >
+            Exportar Excel
+          </button>
+        </div>
+      </header>
+
+      {/* Entrada: Análisis Base */}
+      <Card className="p-4">
+        <h2 className="text-lg font-semibold mb-3 text-sky-800">Agua de alimentación</h2>
+
+        {/* Datos de referencia del estudio (cliente / planta) */}
+        <CardContent className="grid md:grid-cols-5 gap-4 mb-4">
+          <div>
+            <label className="text-sm font-medium">Nombre del cliente</label>
+            <Input
+              type="text"
+              value={meta.cliente}
+              onChange={(e) => setMeta({ ...meta, cliente: e.target.value })}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Planta</label>
+            <Input
+              type="text"
+              value={meta.planta}
+              onChange={(e) => setMeta({ ...meta, planta: e.target.value })}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Localidad</label>
+            <Input
+              type="text"
+              value={meta.localidad}
+              onChange={(e) => setMeta({ ...meta, localidad: e.target.value })}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Analista</label>
+            <Input
+              type="text"
+              value={meta.analista}
+              onChange={(e) => setMeta({ ...meta, analista: e.target.value })}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Fecha</label>
+            <Input
+              type="date"
+              value={meta.fecha}
+              onChange={(e) => setMeta({ ...meta, fecha: e.target.value })}
+            />
+          </div>
+        </CardContent>
+
+        {/* Análisis químico del agua de alimentación */}
+        <CardContent className="grid md:grid-cols-3 gap-4">
+          <div>
+            <label className="text-sm font-medium">pH (medido)</label>
+            <Input
+              type="number"
+              step="0.01"
+              value={feed.ph}
+              onChange={(e) => setFeed({ ...feed, ph: parseFloat(e.target.value) || 0 })}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Alcalinidad (mg/L CaCO₃)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.alcalinidad}
+              onChange={(e) => handleFeed('alcalinidad', e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Temperatura (°C)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.temperatura}
+              onChange={(e) => handleFeed('temperatura', e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Conductividad (µS/cm)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.conductividad}
+              onChange={(e) => handleFeed('conductividad', e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Dureza total (mg/L CaCO₃)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.dureza}
+              onChange={(e) => handleFeed('dureza', e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Calcio Ca²⁺ (mg/L)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.calcio}
+              onChange={(e) => handleFeed('calcio', e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Magnesio Mg²⁺ (mg/L)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.magnesio}
+              onChange={(e) => handleFeed('magnesio', e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Sodio Na⁺ (mg/L)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.sodio}
+              onChange={(e) => handleFeed('sodio', e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Potasio K⁺ (mg/L)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.potasio}
+              onChange={(e) => handleFeed('potasio', e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Cloruros Cl⁻ (mg/L)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.cloruros}
+              onChange={(e) => handleFeed('cloruros', e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Sulfatos SO₄²⁻ (mg/L)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.sulfatos}
+              onChange={(e) => handleFeed('sulfatos', e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium">Sílice SiO₂ (mg/L)</label>
+            <Input
+              type="number"
+              step="0.1"
+              value={feed.silice}
+              onChange={(e) => handleFeed('silice', e.target.value)}
+            />
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Parámetros de operación RO */}
+      <Card className="p-4">
+        <h2 className="text-lg font-semibold mb-3 text-sky-800">Parámetros de operación</h2>
+        <CardContent className="space-y-4">
+          <div>
+            <label className="text-sm font-medium">
+              Recuperación: {(recuperacion * 100).toFixed(0)}%
+            </label>
+            <Slider
+              min={0.05}
+              max={0.85}
+              step={0.01}
+              value={[recuperacion]}
+              onValueChange={(v) => setRecuperacion(v[0])}
+            />
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-4">
+            <div>
+              <label className="text-sm font-medium">Rechazo global de sales</label>
+              <Input
+                type="number"
+                step="0.001"
+                min={0}
+                max={0.999}
+                value={rechazos.sales}
+                onChange={(e) => handleR('sales', e.target.value)}
+              />
+              <p className="text-xs text-slate-500">(Fracción 0–0.999)</p>
+            </div>
+            <div>
+              <label className="text-sm font-medium">Rechazo de dureza (Ca/Mg)</label>
+              <Input
+                type="number"
+                step="0.001"
+                min={0}
+                max={0.999}
+                value={rechazos.dureza}
+                onChange={(e) => handleR('dureza', e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="text-sm font-medium">Rechazo de alcalinidad</label>
+              <Input
+                type="number"
+                step="0.001"
+                min={0}
+                max={0.999}
+                value={rechazos.alcalinidad}
+                onChange={(e) => handleR('alcalinidad', e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="text-sm font-medium">Rechazo de sílice</label>
+              <Input
+                type="number"
+                step="0.001"
+                min={0}
+                max={0.999}
+                value={rechazos.silice}
+                onChange={(e) => handleR('silice', e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="text-sm font-medium">Rechazo de CO₂</label>
+              <Input
+                type="number"
+                step="0.001"
+                min={0}
+                max={0.999}
+                value={rechazos.co2}
+                onChange={(e) => handleR('co2', e.target.value)}
+              />
+              <p className="text-xs text-slate-500">Suele ser bajo (0.05–0.30)</p>
+            </div>
+          </div>
+
+          <div className="grid md:grid-cols-3 gap-4">
+            <div className="col-span-3">
+              <h3 className="text-sky-800 font-semibold text-sm">Polarización de concentración</h3>
+            </div>
+            <div>
+              <label className="text-sm font-medium">Usar flujo Jw y k</label>
+              <select
+                className="w-full border rounded p-2"
+                value={usarFlujoParaCFm ? 'si' : 'no'}
+                onChange={(e) => setUsarFlujoParaCFm(e.target.value === 'si')}
+              >
+                <option value="no">No (CFm directo)</option>
+                <option value="si">Sí (CFm = exp(Jw/k))</option>
+              </select>
+            </div>
+            {!usarFlujoParaCFm && (
+              <div>
+                <label className="text-sm font-medium">CFm (—)</label>
+                <Input
+                  type="number"
+                  step="0.01"
+                  min={1}
+                  max={5}
+                  value={cfm}
+                  onChange={(e) => setCfm(parseFloat(e.target.value) || 1)}
+                />
+              </div>
+            )}
+            {usarFlujoParaCFm && (
+              <>
+                <div>
+                  <label className="text-sm font-medium">Flujo Jw (L/m²·h)</label>
+                  <Input
+                    type="number"
+                    step="0.1"
+                    value={jwLMH}
+                    onChange={(e) => setJwLMH(parseFloat(e.target.value) || 0)}
+                  />
+                </div>
+                <div>
+                  <label className="text-sm font-medium">k (m/s)</label>
+                  <Input
+                    type="number"
+                    step={1e-6}
+                    value={k_ms}
+                    onChange={(e) => setKms(parseFloat(e.target.value) || 1e-8)}
+                  />
+                </div>
+                <div>
+                  <label className="text-sm font-medium">CFm calculado</label>
+                  <div className="border rounded p-2 text-right">{CFmEfectivo.toFixed(3)}</div>
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3">
+            <label className="flex items-center gap-2 cursor-pointer no-print">
+              <input
+                type="checkbox"
+                checked={phSweepEnabled}
+                onChange={(e) => setPhSweepEnabled(e.target.checked)}
+              />
+              <span className="text-sm">Mostrar sensibilidad sílice (pH 7.1 → 9.0)</span>
+            </label>
+
+            <button
+              type="button"
+              onClick={simular}
+              className="ml-4 px-4 py-2 rounded-md bg-emerald-600 text-white text-sm font-medium shadow-sm hover:bg-emerald-700"
+            >
+              Calcular
+            </button>
+          </div>
+
+          {phSweepEnabled && phSweepSeries.length > 0 && (
+            <Card className="p-4 mt-3">
+              <h3 className="text-sm font-medium mb-2">Sensibilidad Sílice vs pH (tabla @20°C)</h3>
+              <ResponsiveContainer width="100%" height={240}>
+                <LineChart data={phSweepSeries}>
+                  <XAxis dataKey="pH" />
+                  <YAxis />
+                  <Tooltip />
+                  <Legend />
+                  <Line type="monotone" dataKey="Si_lim" name="Límite SiO₂ (mg/L)" />
+                  <Line type="monotone" dataKey="SR" name="SR" />
+                  <Line type="monotone" dataKey="Si_cc" name="Si concentrado (mg/L)" dot={false} />
+                </LineChart>
+              </ResponsiveContainer>
+            </Card>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Tabla comparativa */}
+      {tabla.length > 0 && (
+        <Card className="p-4">
+          <h2 className="text-lg font-semibold mb-3 text-sky-800">Composición por corriente</h2>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-sky-100">
+                <tr>
+                  <th className="p-2 text-left">Parámetro</th>
+                  <th className="p-2 text-left">Unidad</th>
+                  <th className="p-2 text-right">Alimentación</th>
+                  <th className="p-2 text-right">Permeado</th>
+                  <th className="p-2 text-right">Concentrado</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tabla.map((r) => (
+                  <tr key={r.parametro} className="border-t">
+                    <td className="p-2">{r.parametro}</td>
+                    <td className="p-2">{r.unidad}</td>
+                    <td className="p-2 text-right">
+                      {typeof r.feed === 'number' ? r.feed.toFixed(3) : r.feed}
+                    </td>
+                    <td className="p-2 text-right">
+                      {typeof r.perm === 'number' ? r.perm.toFixed(3) : r.perm}
+                    </td>
+                    <td className="p-2 text-right">
+                      {typeof r.conc === 'number' ? r.conc.toFixed(3) : r.conc}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      {/* LSI visual + Semáforo de incrustaciones */}
+      {tabla.length > 0 && (
+        <>
+          <Card className="p-4">
+            <h2 className="text-lg font-semibold mb-3 text-sky-800">Semáforo LSI (Langelier) — visual</h2>
+            <div className="grid md:grid-cols-3 gap-4 items-start">
+              <div className="flex items-center gap-3">
+                <div className="text-sm font-medium">Alimentación</div>
+                <SemaforoVisual value={lsiRow.feed} />
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="text-sm font-medium">Permeado</div>
+                <SemaforoVisual value={lsiRow.perm} />
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="text-sm font-medium">Concentrado</div>
+                <SemaforoVisual value={lsiRow.conc} />
+              </div>
+            </div>
+          </Card>
+
+          {semaforo.length > 0 && (
+            <Card className="p-4">
+              <h2 className="text-lg font-semibold mb-3 text-sky-800">Semáforo de incrustaciones (concentrado)</h2>
+              <div className="grid md:grid-cols-2 gap-3">
+                {semaforo.map((s) => {
+                  const isRed = s.color === 'rojo';
+                  const isYellow = s.color === 'amarillo';
+                  const badgeStyle: CSSProperties = isRed
+                    ? {
+                        background: 'linear-gradient(90deg,#fecaca,#f87171)',
+                        color: '#fff',
+                      }
+                    : isYellow
+                    ? {
+                        background: 'linear-gradient(90deg,#fef3c7,#f59e0b)',
+                        color: '#000',
+                      }
+                    : {
+                        background: 'linear-gradient(90deg,#bbf7d0,#16a34a)',
+                        color: '#fff',
+                      };
+                  const containerStyle: CSSProperties = isRed
+                    ? { background: '#fff1f2', borderColor: '#fecaca' }
+                    : isYellow
+                    ? { background: '#fffbeb', borderColor: '#fde68a' }
+                    : { background: '#ecfdf5', borderColor: '#bbf7d0' };
+                  return (
+                    <div
+                      key={s.especie}
+                      className={`rounded-xl p-3 border ${isRed ? 'animate-pulse' : ''}`}
+                      style={{ ...containerStyle, position: 'relative' }}
+                      title={s.detalle}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-800">{s.especie}</span>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: 76,
+                              height: 32,
+                              borderRadius: 16,
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              fontWeight: 700,
+                              ...badgeStyle,
+                            }}
+                          >
+                            {s.color.toUpperCase()}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-sm text-slate-600 mt-1">{s.detalle}</div>
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="text-xs text-slate-500 mt-2">
+                Criterio: verde ≤0.8 · amarillo 0.8–1.1 · rojo &gt;1.1 del índice de saturación (SR).
+              </p>
+            </Card>
+          )}
+        </>
+      )}
+
+      {/* Gráfico pH vs Recuperación (solo pantalla, oculto en PDF) */}
+      {serieEquilibrio.length > 0 && (
+        <Card className="p-4 no-print">
+          <h2 className="text-lg font-semibold mb-3 text-sky-800">pH vs Recuperación</h2>
+          <ResponsiveContainer width="100%" height={360}>
+            <LineChart data={serieEquilibrio}>
+              <XAxis
+                dataKey="rec"
+                label={{ value: 'Recuperación', position: 'insideBottom', offset: -5 }}
+              />
+              <YAxis />
+              <Tooltip />
+              <Legend />
+              <Line type="monotone" dataKey="pH_perm" name="pH permeado" />
+              <Line type="monotone" dataKey="pH_conc" name="pH concentrado" />
+            </LineChart>
+          </ResponsiveContainer>
+        </Card>
+      )}
+    </div>
+  );
+}
+
